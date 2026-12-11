@@ -33,7 +33,6 @@ huge weights, small values with huge weights).
 """
 
 import os
-from array import array
 from bisect import bisect_right
 
 # ----------------------------------------------------------------------
@@ -101,6 +100,16 @@ def branch_and_bound(items, W, node_budget):
     if val > best:
         best = val
 
+    def bound_of(idx, cap, val):
+        # LP bound: whole items from idx that fit, then a fraction of
+        # the break item.  All integer arithmetic.
+        j = br(pref_w, pref_w[idx] + cap, idx, n + 1) - 1
+        bound = val + (pref_v[j] - pref_v[idx])
+        rem = cap - (pref_w[j] - pref_w[idx])
+        if j < n and rem > 0:
+            bound += (rem * vs[j]) // ws[j]
+        return bound
+
     nodes = 0
     stack = [(0, W, 0)]
     pop = stack.pop
@@ -114,18 +123,24 @@ def branch_and_bound(items, W, node_budget):
             best = val
         if idx >= n:
             continue
-        # LP bound: whole items from idx that fit, then a fraction of
-        # the break item.  All integer arithmetic.
-        j = br(pref_w, pref_w[idx] + cap, idx, n + 1) - 1
-        bound = val + (pref_v[j] - pref_v[idx])
-        rem = cap - (pref_w[j] - pref_w[idx])
-        if j < n and rem > 0:
-            bound += (rem * vs[j]) // ws[j]
-        if bound <= best:
+        if bound_of(idx, cap, val) <= best:
             continue
         push((idx + 1, cap, val))  # exclude, explored second
         if ws[idx] <= cap:
             push((idx + 1, cap - ws[idx], val + vs[idx]))  # include first
+        # Gap check: sample the open stack's bounds.  A wide sampled
+        # gap means the true open gap is at least as wide, so the LP
+        # bound is too weak to prove optimality here and the packed
+        # DP should take over; a hair-wide gap means this search is
+        # about to finish and should run on.
+        if nodes % 1200 == 0 and stack:
+            open_bound = 0
+            for i2, c2, v2 in stack[:64] + stack[-64:]:
+                bb = bound_of(i2, c2, v2)
+                if bb > open_bound:
+                    open_bound = bb
+            if open_bound - best > max(8, best // 5000):
+                return None
     return best
 
 
@@ -234,32 +249,54 @@ def swar_capacity(items, W, total_v):
 
 
 def swar_value(items, W, total_v):
-    """DP over values packed into 64-bit fields: field v holds the
+    """DP over values packed into narrow fields: field v holds the
     minimum weight achieving value v (INF = unreachable).  The
     field-wise min uses the same guard-bit borrow trick, mirrored.
+
+    Field width is the smallest byte-aligned width whose guard bit
+    clears twice the capacity, so INF + w can never carry into the
+    next field and a stored weight above W stays distinguishable
+    from INF; byte alignment keeps the final field scan a plain
+    array read.
     """
-    field_fill = (1 << 64) - 1
-    inf = 1 << 62
-    ones = ((1 << ((total_v + 1) << 6)) - 1) // field_fill
-    guard = ones << 63
-    full = (1 << ((total_v + 1) << 6)) - 1
+    # INF = W + 1: stored weights never exceed it (a candidate above
+    # W + 1 never beats a stored weight at most W + 1), so a
+    # candidate is at most 2W + 1 and the field width only has to
+    # keep 2W + 1 clear of the guard bit.
+    if W < (1 << 14):
+        f, code = 16, "H"
+    elif W < (1 << 30):
+        f, code = 32, "I"
+    else:
+        f, code = 64, "Q"
+    field_fill = (1 << f) - 1
+    inf = W + 1
+    nf = total_v + 1
+    ones = ((1 << (f * nf)) - 1) // field_fill
+    guard = ones << (f - 1)
+    full = ones * field_fill
     inf_packed = inf * ones
     P = inf_packed & ~field_fill  # value 0 at weight 0
     cur_max = 0
     for w, v in items:
-        cand = ((P << (v << 6)) + w * ones) & full
-        low = (1 << (v << 6)) - 1
+        if w > W or not v:
+            continue
+        sh = v * f
+        cand = ((P << sh) + w * ones) & full
+        low = (1 << sh) - 1
         cand = (cand & ~low) | (inf_packed & low)
         hi = cur_max + v
         if hi < total_v:
-            keep = (1 << ((hi + 1) << 6)) - 1
+            keep = (1 << ((hi + 1) * f)) - 1
             cand = (cand & keep) | (inf_packed & ~keep)
         d = (P | guard) - cand
-        m = ((d & guard) >> 63) * field_fill
+        m = ((d & guard) >> (f - 1)) * field_fill
         P = (cand & m) | (P & ~m)
         cur_max = hi
-    fields = array("Q")
-    fields.frombytes(P.to_bytes((total_v + 1) << 3, "little"))
+    from array import array
+
+    fields = array(code)
+    fields.frombytes(P.to_bytes(nf * (f // 8), "little"))
     ans = total_v
     while ans > 0 and fields[ans] > W:
         ans -= 1
@@ -390,28 +427,49 @@ def solve_case(items, W):
     n = len(items)
     if n == 0 or W == 0:
         return 0
+    # One pass for the totals; when weight-class pruning may apply
+    # (large n, modest W) the same pass fills per-weight buckets.
+    prune = n > 1000 and W < 10_000_000
+    buckets = [[] for _ in range(W + 1)] if prune and W <= 200_000 else None
+    by_weight = {} if prune and buckets is None else None
     total_w = 0
     total_v = 0
-    for w, v in items:
-        total_w += w
-        total_v += v
+    if buckets is not None:
+        for w, v in items:
+            total_w += w
+            total_v += v
+            buckets[w].append(v)
+    elif by_weight is not None:
+        for w, v in items:
+            total_w += w
+            total_v += v
+            by_weight.setdefault(w, []).append(v)
+    else:
+        for w, v in items:
+            total_w += w
+            total_v += v
     if total_w <= W:
         return total_v
 
     # Weight-class pruning: at most W//w items of weight w can ever
     # be taken, so keep only that many of the highest values.  This
     # collapses the N=20000, W=60 shape from 20000 items to ~261.
-    if n > 1000 and W < 10_000_000:
-        by_weight = {}
-        for w, v in items:
-            by_weight.setdefault(w, []).append(v)
+    if prune:
+        from heapq import nlargest
+
         pruned = []
-        for w, vs in by_weight.items():
+        extend = pruned.extend
+        if buckets is not None:
+            classes = enumerate(buckets)
+        else:
+            classes = by_weight.items()
+        for w, vs in classes:
+            if not vs or w == 0:
+                continue
             keep = W // w
             if len(vs) > keep:
-                vs.sort(reverse=True)
-                vs = vs[:keep]
-            pruned.extend((w, v) for v in vs)
+                vs = nlargest(keep, vs)
+            extend((w, v) for v in vs)
         items = pruned
         n = len(items)
 
@@ -453,11 +511,15 @@ def solve_case(items, W):
     # beats every DP.  When it stalls, the case meets a DP bound and
     # the packed SWAR DP is the fast exact route; core reduction
     # only earns its overhead when neither DP bound is cheap.
-    ans = branch_and_bound(items, W, 3000)
-    if ans is not None:
-        return ans
     cost_cap = n * (W + 1)
     cost_val = n * (total_v + 1)
+    if cost_cap <= 30_000 and cost_cap <= cost_val:
+        return swar_capacity(items, W, total_v)
+    if cost_val <= 30_000:
+        return swar_value(items, W, total_v)
+    ans = branch_and_bound(items, W, 60_000)
+    if ans is not None:
+        return ans
     if cost_cap <= 2_000_000 and cost_cap <= cost_val:
         return swar_capacity(items, W, total_v)
     if cost_val <= 2_000_000:
